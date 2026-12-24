@@ -1,0 +1,59 @@
+--- a/file_service.py
++++ b/file_service.py
+@@ -331,7 +331,17 @@
+                 with DB.atomic():
+                     for dup in existing[1:]:
+                         File.update(parent_id=keep_id).where(File.parent_id == dup.id).execute()
+-                        cls.delete_by_id(dup.id)
++                        # [本地补丁 2026-09-22] 原为 cls.delete_by_id(dup.id)。
++                        # CommonService.delete_by_id 带 @DB.connection_context(),
++                        # 其退出钩子会调用 db.close();而此处外层 with DB.atomic()
++                        # 的事务仍然开着 → peewee 直接抛
++                        #   OperationalError('Attempting to close database while
++                        #                     transaction is open.')
++                        # 后果:只要库里出现重复文件夹记录,该库**所有上传永久失败**
++                        # (实测企业库_000688/002340/300718/300850 被整库拒收,且与
++                        #  并发数、解析负载、MySQL 参数均无关)。
++                        # 改为直接执行同一条 DELETE,绕开连接上下文包装。
++                        cls.model.delete().where(cls.model.id == dup.id).execute()
+             return existing[0].to_dict()
+         file = {
+             "id": get_uuid(),
+@@ -369,7 +379,17 @@
+                 with DB.atomic():
+                     for dup in existing[1:]:
+                         cls.model.update(parent_id=keep_id).where(cls.model.parent_id == dup.id).execute()
+-                        cls.delete_by_id(dup.id)
++                        # [本地补丁 2026-09-22] 原为 cls.delete_by_id(dup.id)。
++                        # CommonService.delete_by_id 带 @DB.connection_context(),
++                        # 其退出钩子会调用 db.close();而此处外层 with DB.atomic()
++                        # 的事务仍然开着 → peewee 直接抛
++                        #   OperationalError('Attempting to close database while
++                        #                     transaction is open.')
++                        # 后果:只要库里出现重复文件夹记录,该库**所有上传永久失败**
++                        # (实测企业库_000688/002340/300718/300850 被整库拒收,且与
++                        #  并发数、解析负载、MySQL 参数均无关)。
++                        # 改为直接执行同一条 DELETE,绕开连接上下文包装。
++                        cls.model.delete().where(cls.model.id == dup.id).execute()
+             return
+         file_id = get_uuid()
+         file = {
+@@ -408,7 +428,17 @@
+                 with DB.atomic():
+                     for dup in existing[1:]:
+                         cls.model.update(parent_id=keep_id).where(cls.model.parent_id == dup.id).execute()
+-                        cls.delete_by_id(dup.id)
++                        # [本地补丁 2026-09-22] 原为 cls.delete_by_id(dup.id)。
++                        # CommonService.delete_by_id 带 @DB.connection_context(),
++                        # 其退出钩子会调用 db.close();而此处外层 with DB.atomic()
++                        # 的事务仍然开着 → peewee 直接抛
++                        #   OperationalError('Attempting to close database while
++                        #                     transaction is open.')
++                        # 后果:只要库里出现重复文件夹记录,该库**所有上传永久失败**
++                        # (实测企业库_000688/002340/300718/300850 被整库拒收,且与
++                        #  并发数、解析负载、MySQL 参数均无关)。
++                        # 改为直接执行同一条 DELETE,绕开连接上下文包装。
++                        cls.model.delete().where(cls.model.id == dup.id).execute()
+             return
+         folder = cls.new_a_file_from_kb(tenant_id, KNOWLEDGEBASE_FOLDER_NAME, root_id)
+ 

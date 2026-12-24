@@ -1,0 +1,15 @@
+# GPU 版 RAGFlow v0.27.2:官方镜像 + onnxruntime-gpu(CUDA 12)替换 CPU 版
+# 使 DeepDOC 的 OCR/布局识别/表格识别(load_model)走 CUDAExecutionProvider
+# (2026-10-23 N1:基座 0.27.0→0.27.2;补丁兼容性经 patches/apply_patches.sh v0.27.2 验证 4/4)
+FROM infiniflow/ragflow:v0.27.2
+
+ARG PIP_INDEX=https://mirrors.aliyun.com/pypi/simple
+
+RUN /ragflow/.venv/bin/pip3 uninstall -y onnxruntime && \
+    /ragflow/.venv/bin/pip3 install --no-cache-dir -i ${PIP_INDEX} \
+      "torch>=2.5.0,<3.0.0" \
+      "onnxruntime-gpu==1.23.2" \
+      nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 \
+      nvidia-curand-cu12 nvidia-cufft-cu12 && \
+    /ragflow/.venv/bin/python3 -c "import onnxruntime; print('ORT:', onnxruntime.__version__, onnxruntime.get_available_providers())" && \
+    /ragflow/.venv/bin/python3 -c "import torch; print('torch cuda:', torch.cuda.is_available())"

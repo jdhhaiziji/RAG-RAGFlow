@@ -1,0 +1,300 @@
+# 本机补充覆盖(自动被 docker compose 合并):
+# - tei(cpu/gpu 两种形态)挂载本地已下载的 embedding 模型(官方镜像不含模型,/data 需自备)
+services:
+  # 2026-10-16 数据盘迁移:es 索引/mysql 元数据/redis 全部改挂 /mnt/ssd4t(致态 4TB),
+  # 与 minio(已迁)同盘;数据盘1(/mnt/data)此后只保留 tsdb 等内容。
+  es01:
+    volumes:
+      - /mnt/ssd4t/ragflow/esdata01:/usr/share/elasticsearch/data
+    # 2026-10-24 内存优化: 镜像默认堆 = min(容器内存/2, 31G) ≈ 3.85G(Xms3849m 实测),
+    # 加上 off-heap 文件缓存 RSS 会到 5.5G, 是基础设施最大单项之一。
+    # 显式钉 2G 堆: 单机 62G / 研报重任务需 16G 峰值时, 给重任务腾出余量。
+    # 若后续出现"ES 检索变慢/字段数据超限", 优先回调到 3g 而不是恢复动态分配。
+    environment:
+      - ES_JAVA_OPTS=-Xms2g -Xmx2g
+  mysql:
+    volumes:
+      - /mnt/ssd4t/ragflow/mysql_data:/var/lib/mysql
+      - ./mysql_conf:/etc/mysql/conf.d:ro
+      - ./init.sql:/data/application/init.sql
+  redis:
+    volumes:
+      - /mnt/ssd4t/ragflow/redis_data:/data
+  tei-cpu:
+    volumes:
+      - ./tei_data:/data
+  # 强制 utf8mb4 连接字符集(否则带 emoji 文件名入库报 Illegal mix of collations)
+  # (mysql 的 volumes 已上移至本文件头部数据盘迁移段)
+  # 任务执行器配置:2026-09-05 起切 GPU 镜像(onnxruntime-gpu),
+  # DeepDOC 的 OCR/布局/表格识别全部走 CUDA,OCR 不再吃满 CPU
+  ragflow-cpu:
+    image: ragflow-gpu:v0.27.2
+    cap_add:
+      - SYS_PTRACE
+    deploy:
+      resources:
+        # CPU 配额(2026-09-10 全量解析完成后回调 16 核;2026-09-11 提到 20 核以配合 6 并发;
+        # 2026-09-11 用户指示**回调 16 核** —— 解析高峰已过、宿主机 load 已回落至 1.6)
+        # 2026-09-24 提到 24 核(配合执行器并发上调,最终定档 7 —— 见下 --workers 处实录)。
+        # 2026-10-30: memory 12G 加在此处(治 ragflow OOM;compose 不允许 deploy 重复)。
+        # 依据(4 分钟窗口实测):瓶颈**不是算力**而是每 chunk 两次远端 LLM 往返 ——
+        # async_chat 4941 次(关键词抽取 2472 + 问题生成 2486 + RAPTOR 135),而同期
+        # 容器 CPU 只用 4.17/16 核、GPU 利用率 0~32%(108W/300W)、主机 load 11/32、
+        # API 零限流(日志里 46 处"429"经核实是 `used_tokens: 429` 与时间戳毫秒,非 HTTP 429)。
+        # 执行器绝大多数时间在等网络 → 加 CPU 配额与并发能提速(实测 14.2 → 30.0 篇/分)。
+        # 留 8 核给宿主与其它容器。
+        limits:
+          cpus: "24"
+          memory: 12g
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ./sitecustomize.py:/ragflow/.venv/lib/python3.13/site-packages/sitecustomize.py:ro
+      - ./patches/naive.py:/ragflow/rag/app/naive.py:ro
+      # v0.27.2：仅 OCR 文本识别遭遇 CUDA BFCArena 不足时，同模型逐行 CPU 回退。
+      - ./patches/ocr_rec_safe.py:/ragflow/deepdoc/vision/ocr.py:ro
+      # P1(2026-09-22):去掉 common/misc_utils.pip_install_torch() 在模型加载
+      # 热路径上的 `pip install torch` —— 每个执行器省 ~37s,且不再因 pip 失败
+      # 被 cuda_is_available() 静默吞掉而降级到 CPU。
+      - ./patches/misc_utils.py:/ragflow/common/misc_utils.py:ro
+      # P3(2026-09-22):修 api/db/services/file_service.py 的去重分支缺陷 ——
+      # 原实现在 `with DB.atomic()` 里调用 cls.delete_by_id(dup.id),
+      # 而 CommonService.delete_by_id 带 @DB.connection_context(),退出时会
+      # db.close();此时事务仍开着 → peewee 抛
+      #   OperationalError('Attempting to close database while transaction is open.')
+      # 结果:**只要库内出现重复文件夹记录,该库所有上传永久失败**
+      # (实测企业库_000688/002340/300718/300850 被整库拒收)。共 3 处,已改为等价直连 DELETE。
+      - ./patches/file_service.py:/ragflow/api/db/services/file_service.py:ro
+      # P4(2026-10-17):修 deepdoc/parser/pdf_parser.py 的**逐框乱码误判** ——
+      # `_is_garbled_by_font_encoding` 的 min_chars 在逐框调用点被硬降到 5,
+      # 而判据是三个**比例**(subset_ratio>=0.3 且 cjk_ratio<0.05 且 punct_ratio>0.4)。
+      # 5~9 字符的框上 `cjk_ratio<0.05` 等价于「一个 CJK 都没有」,而中文 PDF 字体
+      # 几乎总是 subset 嵌入(subset_ratio 恒真),于是**纯数字/百分比的财务表格单元
+      # 必然被误判为乱码** → 执行 `b["text"]=""` 丢弃已正确抽取的文本并改走逐框 OCR。
+      # 实测(容器内用 RAGFlow 自己的 pdfplumber + RAGFlowPdfParser 跑真实 box 粒度,
+      # 样本=企业库_01164 的 2025年度報告,246 页):
+      #   min_chars=5  → 触发 **47** 次无谓 OCR 回退;min_chars=20 → **0** 次。
+      #   被误判的 47 框 100% 是「0 个 CJK 且 <20 字符」,原文如 '(1,394) ' '(8,952)'
+      #   '56.29% (L)' '6.28% (P)',字体 UYXBEE+HelveticaNeueLTStd-Bd 等。
+      # 补丁**只改 1 行**:把逐框路径的阈值对齐到该函数自身默认值 20
+      #   (= 同文件页级调用点 line ~1649 一直在用、从未误报的口径),非自创阈值。
+      # 收益:①削减港股繁体件的无谓 OCR(83 倍长尾的主要来源);②降低每进程 arena
+      #   反复申请卷积内存(`p2o.Conv.0/2`)的压力 —— 那正是 2026-10-16~17
+      #   `bfc_arena Available memory of 0`、54 篇 progress=-1 的压力来源之一。
+      # 数据准确性:已抽验入库 chunk,'56.29% (L)' 与 '4,278,695,652 (L)' 完整正确、
+      #   表格结构在 → 本补丁是**性能/稳定性**修复,不是纠错,无召回回归风险。
+      # ⚠ 未改动 --workers / OCR_GPU_MEM_LIMIT_MB / 邻居显存(用户明令不动显存方案)。
+      - ./patches/pdf_parser.py:/ragflow/deepdoc/parser/pdf_parser.py:ro
+      - /home/youan/.dsh/qorex-research/logs:/ragflow_ocr_logs
+    command:
+      - --enable-adminserver
+      - --init-model-provider-tables
+      # 2026-09-11 用户选 A:提高解析并发。
+      # 依据(实测):主机 32 核 / 容器限 16 核;GPU RTX6000Ada 49GB 显存、当时仅用 20GB;
+      # 4 workers × 4 线程(=16 线程)是原设计;提并发同时把**每 worker 线程降到 3**
+      # (6×3=18 ≈ 20 核配额,避免线程超订反而变慢),OCR 显存 4GB×6=24GB 仍在余量内。
+      # 2026-09-24 并发/显存调优实录(用户硬要求:**GPU 必须保留 ≥10GB 安全冗余,
+      # 且优先稳定而非吞吐**)。最终定档 **5 执行器 @ cap2048 / 24 核 / 每 worker 2 线程**。
+      #
+      # ── 四种配置全部实测过 ──
+      #   ① 12 执行器 @cap2048:free **20MiB**,ONNX 报
+      #      `bfc_arena.cc:359 Failed to allocate memory for requested buffer of size 56279040`
+      #      → **全局显存打爆**。
+      #   ② 8 执行器 @cap**1536**:全局宽裕(free 18.3GB),但报
+      #      `Available memory of **0** is smaller than requested bytes of 8352256`
+      #      → **每进程 arena 上限被耗尽**(不是全局 OOM),**静默打挂 4 篇文档**
+      #        (企业库_603345 安井食品,document.progress=-1,不看日志发现不了)。
+      #      ⇒ **cap 不得低于 2048**;调低 cap 不给别人让空间,只让本进程 OCR 失败。
+      #   ③ 7 执行器 @cap2560:吞吐最好(30 篇/分、4380 任务/时)但 free 只 **6069MiB** ❌
+      #   ④ 6 执行器 @cap2048:3840 任务/时,但 free **稳态 9676~9852MiB(9.4~9.6GB)**,
+      #      连续 6 分钟采样已趋平台(3 分钟只涨 18MiB)、arena 报错 0、失败 0 ——
+      #      仍**略低于 10GB 目标**,故按"优先稳定"再降到 5。
+      #
+      # ── 显存预算:必须用「每执行器**真实**成本」,不能用 nvidia-smi 进程表可见值 ──
+      # nvidia-smi 的 per-process 记账对**持有多个 CUDA 上下文的进程会少报**,
+      # 实测差额 ~1.95GB/执行器(2026-09-30 用两个稳态点解出):
+      #   空闲(执行器未加载模型): 总  7152 = TEI 3224 + 基底 3928
+      #   5 执行器稳态(cap2048) : 总 35652 = 可见 18508 + TEI 3224 + 不可归属 13920
+      #     → 不可归属随执行器数增长:3928 → 13920,增量 9992/5 ≈ **1.95GB 每个**
+      #     → 每执行器**真实**成本 ≈ 可见 3.7 + 不可见 1.95 = **5.6GB**
+      #   验算:5×5.6 + TEI 3.2 + 基底 3.9 = 35.1GB ≈ 实测 34.8GB ✅
+      #         12×5.6 + 7.1 = 74GB ≫ 48GB → 与"12 执行器 free 仅 20MiB"一致 ✅
+      # ⚠ 别误判成"TEI 随并发膨胀":TEI 各只有 1 个 text-embeddings-router 进程,
+      #   实测**恒定** 1628+1596=3224MiB,从未变过(我曾把不可归属错记到它头上)。
+      # 预算:49140 − 10240(≥10GB 冗余) − 3224(TEI) − 3928(基底) = 31748 MiB
+      #       31748 / 5734 ≈ 5.5 ⇒ **5 个是上限**;6 个 → free 7.3GB ❌
+      # (deepdoc 独立服务卸载 OCR 这条腾显存的路已查证不可行,见 OPS.md 铁律 10。)
+      #
+      # ── 提速的真实来源不是执行器数 ──
+      # 瓶颈是**每 chunk 两次远端 LLM 往返**(4 分钟窗口 async_chat 4941 次:
+      # 关键词 2472 + 问题 2486 + RAPTOR 135),容器 CPU 只用 4~8 核 / 24 核配额。
+      # 故收益主要来自 **CPU 配额 16→24 核 + cap 4096→2048 腾冗余**;
+      # 用户明确**不关** auto_keywords/auto_questions,故再提速只剩"换本地小模型"一条路。
+      #
+      # ── 2026-10-17: 3 → 2。理由不是吞吐,是**显存预算已不再成立** ──
+      # 铁律 10 的原始预算(49140 − 10240 冗余 − 3224 TEI − 3928 基底 = 31748)
+      # **漏算了两个后来常驻的邻居**: bge-m3 3482 + qwen3-embed 9248 = 12730 MiB。
+      # 补上后: 31748 − 12730 = **19018 MiB** 才是执行器真实可用额度。
+      # 实测(10-17 10:37,3 执行器稳态): memory.used=30565 / free=17937,
+      # 已低于「≥10GB 冗余」口径,且 arena 正在打挂文档(见下 cap 处)。
+      # 2 执行器 @cap3072 真实成本 ≈ 2×6.6GB = 13.2GB < 19018 ✓ 重新满足 ≥10GB 冗余。
+      # 3 执行器 @cap3072 ≈ 19.8GB > 19018 ✗ —— 故「加 cap」必须与「减执行器」同时做。
+      # 2026-11-30：日常无排队文档，2 → 1；保留 OCR cap=8192 和 12G 容器上限，
+      # 不降低单文档峰值余量。大吞吐批处理时可按备份恢复为 2。
+      # 2026-12-23: 1 → 2（按上方 2026-11-30 预案「大吞吐批处理时恢复为 2」执行）。
+      # 场景: 4,764 份下载资料入库 + 279 份积压。实测单 worker 时容器 CPU 仅 4.5%、
+      # mem 5.1G/12G,解析器空闲等网络。扫描页 OCR 已改走 OCR Hub qwen 线上通道,
+      # DeepDoc GPU OCR 显存压力的前提已变;仍按预案只恢复到 2,不追加。
+      - --workers=2
+      # Keep the existing Redis consumer identity for in-flight work across recreation.
+      - --host-id=d0b08a970259
+      # 2026-10-30 治根(ragflow_sweep OOM 11 次/周): 容器上限 10G→12G。
+      # 实测稳态: 2 executor × ~3.2G + server ~2.5G ≈ 8.9G,日常 91% 逼近;
+      # 解析大文档(年报/招股书 7~24MB)单 executor 飙到 4G+ 即穿顶
+      # (OOMKilled=true,10-25 06:45 task_executor 被杀 → ragflow_sweep failed)。
+      # 不降 worker(保解析吞吐),提容器上限。
+      # 预算: 基础设施 19.4G → 21.4G,重任务 24G 不变,21.4+24+2 ≈ 47.4G < 62G,
+      # 仍有 ~15G 余量,不触及 earlyoom 10% 红线。
+      # (memory 12G 写在上方 deploy.resources.limits 里,compose 不允许 deploy 重复定义)
+    environment:
+      - DEVICE=gpu
+      - TABLE_AUTO_ROTATE=false
+      # 2026-09-24:3 → 2。5 执行器 × 2 = 10 线程 ≤ 24 核配额(不超订)。
+      # sitecustomize.py 只认这些环境变量(单一真源),改这一处即可,不会两处打架。
+      - OMP_NUM_THREADS=2
+      - TORCH_NUM_THREADS=2
+      - OPENBLAS_NUM_THREADS=2
+      - MKL_NUM_THREADS=2
+      - NUMEXPR_NUM_THREADS=2
+      # 2026-09-24:4096 → **2048**。这是 arena 的**下限**,不是可随便调的旋钮:
+      #   · 1536 实测会把 arena 打穿 → `Available memory of 0 is smaller than
+      #     requested bytes of 8352256`,且失败是**静默的**(文档 progress=-1,
+      #     不看日志发现不了,本次实测打挂 4 篇)。
+      #   · 2048 实测**不出现** arena 耗尽(12 执行器那次的报错是全局打爆,不是 cap 不够)。
+      #   · 4096(原值)单进程吃到 3714~4738MiB,6 执行器时 free 只剩 7482MiB,
+      #     **不满足用户要求的 ≥10GB 冗余**;降到 2048 后 free 回到 ~12GB。
+      # 判据(改完必查,详见 OPS.md 铁律 10):
+      #   日志里 `bfc_arena`/`Available memory of 0` 必须为 **0** 条,
+      #   且 `SELECT COUNT(*) FROM document WHERE progress<0` 必须为 **0**。
+      #
+      # ── 2026-10-17: 2048 → 3072。cap=2048 对当前年报负载已被实测打穿 ──
+      # 「2048 实测不出现 arena 耗尽」的结论(09-24/09-30 立)**对大型港股年报不成立**。
+      # 实测 10-17 09:20–10:05(解析 7~24MB 年报/招股书时):
+      #   bfc_arena 错误 **987 条**(判据要求 0)、`Cancelled all tasks` **384 篇**、
+      #   `document.progress<0` 由 13 → **52**(17 分钟内 +39,约 2.3 篇/分钟)。
+      # 报错形态与铁律 10 里「8 执行器 @cap1536」那一行完全同构 ——
+      # **每进程 arena 耗尽**,而非全局显存打爆:
+      #   `Available memory of 1048576 is smaller than requested bytes of 3686656` ×211
+      #   `Available memory of 0        is smaller than requested bytes of 1966336` ×163
+      #   `Available memory of 1048576 is smaller than requested bytes of 4941312` ×127
+      # 受害者全部是 7~24MB 大 PDF,且全部死在 `Page(1~12)` 第一个 OCR 块。
+      # 已排除的两个误判方向:
+      #   · **不是** 2026-10-08 那条代理停摆(容器内 curl api.deepseek.com 返 401/0.1s,连通正常);
+      #   · **不是** vLLM 抢显存(07:20-07:40 与 08:55-09:15 两个 vLLM 尝试窗内 arena 错误均为 **0**)。
+      # 依铁律 10「cap 不得低于 2048、省显存只能减执行器数」,故 +50% cap 与 workers 3→2 配套。
+      # 2026-11-16 经用户批准上调 3072→8192:根因是 25-50MB 扫描版券商 PDF 在布局 OCR
+      # 阶段 arena 打穿(bfc_arena.cc:359,BiasSoftmax/Conv 节点 RUNTIME_EXCEPTION)。
+      # 预算核算(实测 GPU free 24.4GB / 总 49140MiB):2 执行器 × 8GB = 16GB 全打满时
+      # 仍余 ~8.4GB + 本栈当前未占满的余量,满足「free ≥10GB」红线的容差需在重建后
+      # 用 ragflow_preflight + stability_watch 复验;超红线则回退本备份(.bak-20261116-ocr8g)。
+      - OCR_GPU_MEM_LIMIT_MB=8192
+      - OCR_QUALITY_GATE=1
+      - OCR_QUALITY_LOG=/ragflow_ocr_logs/ocr_quality.jsonl
+      - OCR_INTER_OP_NUM_THREADS=2
+      - OCR_INTRA_OP_NUM_THREADS=2
+      # 2026-09-30 效率实验:kNextPowerOfTwo → **kSameAsRequested**。
+      # 动机:显存是执行器数的天花板(见 --workers 处),而 kNextPowerOfTwo 会把每次
+      # arena 扩容**向上取整到 2 的幂**(浪费显存);kSameAsRequested 按需精确分配。
+      # 若单执行器占用下降,就能在**不动任何精度相关配置**的前提下加执行器 → 直接提速。
+      # 基线 A(kNextPowerOfTwo / 5 执行器 / cap2048,40 篇大 PDF 负载下实测):
+      #   单执行器 3716/3724/3716/3714/3716 MiB(合计 18586,均值 3717)
+      #   总占用 35730 / free 12773 / 非执行器开销 17144 MiB / arena 报错 0
+      # ⚠ 值只能取 ORT 认的两个枚举之一,拼错会**静默回退 CPU**(见下 P0)。
+      # 2026-09-30 实验结论:**kSameAsRequested 不可用,已回退 kNextPowerOfTwo**。
+      # 动机是它按需精确分配、比 kNextPowerOfTwo(向上取整到 2 的幂)省显存,
+      # 实测确实省了 ~9%(单执行器 3724 → 3474 MiB),一度以为能多塞 1 个执行器。
+      # 但代价是**打穿 arena**:大页面 OCR 需要**单块 85~93MB 连续显存**
+      # (FusedMatMul / Conv 节点),kSameAsRequested 不预留增长空间,于是报
+      #   `Available memory of 12410368 is smaller than requested bytes of 85800960`
+      #   `Available memory of 12680448 is smaller than requested bytes of 93280000`
+      # 实测**打挂 5 篇**(藏格矿业 2024/2025 年报 ×2、年报__000408 ×2、顺丰控股 2024 年报)。
+      # ⇒ kNextPowerOfTwo 的"浪费"是**为大块连续分配预留余量**,不是可以省掉的开销。
+      # 想省显存只能降 cap(≤1536 已实测打挂文档)或减执行器数,没有第三条路。
+      - OCR_ARENA_EXTEND_STRATEGY=kNextPowerOfTwo
+      # P0 修复(2026-09-22):原值写成了 kNextPowerTwo(少 "Of"),ORT 认的枚举是
+      # kNextPowerOfTwo。拼写错误使 CUDAExecutionProvider 初始化直接失败:
+      #   EP Error ... Parse Failed to parse provider option "arena_extend_strategy":
+      #   NameToEnum Failed to map enum name to value: kNextPowerTwo
+      # 而 onnxruntime 会**静默回退 CPUExecutionProvider**,且 ocr.py 是先打
+      # "uses GPU" 日志再建 session —— 于是日志满篇 GPU、实际全部解析跑在 CPU 上
+      # (实测:nvidia-smi 里 6 个 task_executor 进程一个都不存在)。
+      # 2026-09-30 复现实证:容器内用错拼值建 InferenceSession **不抛异常**,
+      # 只打印 `Falling back to ['CPUExecutionProvider'] and retrying`,
+      # 然后 get_providers() 返回 CPUExecutionProvider —— 与铁律 5 描述完全一致。
+      # 2026-10-08:宿主代理(clash TUN)开启后 docker 桥接网络直连外网全部超时,
+      # 执行器的远端 LLM 调用(api.deepseek.com)静默挂起 → 解析停摆。
+      # 修复:LLM 出网走宿主代理;内网组件(es01/mysql/redis/minio 等)必须 NO_PROXY 排除。
+      # ⚠ 代理地址须用 docker 网关 IP(192.168.48.1),127.0.0.1 在容器内指容器自身。
+      - HTTP_PROXY=http://192.168.48.1:7890
+      - HTTPS_PROXY=http://192.168.48.1:7890
+      - http_proxy=http://192.168.48.1:7890
+      - https_proxy=http://192.168.48.1:7890
+      # Direct only for the tested model endpoint; keep all other proxy settings.
+      - NO_PROXY=localhost,127.0.0.1,es01,mysql,redis,minio,tei,tei-gpu,tei-rerank-proxy,tei-reranker,localhost,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,api.deepseek.com
+      - no_proxy=localhost,127.0.0.1,es01,mysql,redis,minio,tei,tei-gpu,tei-rerank-proxy,tei-reranker,localhost,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,api.deepseek.com
+  tei-gpu:
+    # 2026-11-30：Qwen3 仍在持续服务，保留在线；只收敛加载期分词线程与请求上限。
+    # 与 bge/reranker 已验证参数一致，4G RAM 硬上限且禁用容器 swap，模型/维度不变。
+    command: ["--model-id", "/data/Qwen/Qwen3-Embedding-0.6B", "--auto-truncate",
+              # 2026-12-21: 与单输入上限对齐；旧值下 8362 词元无法进入任何批次。
+              "--max-batch-tokens", "32768", "--max-concurrent-requests", "64",
+              "--tokenization-workers", "4"]
+    mem_limit: 4g
+    memswap_limit: 4g
+    volumes:
+      - ./tei_data:/data
+  # 本地 reranker: TEI 跑 bge-reranker-v2-m3, proxy 把 Jina 风格协议翻译成 TEI /rerank
+  tei-reranker:
+    image: ghcr.io/huggingface/text-embeddings-inference:1.8
+    container_name: ragflow-tei-reranker-1
+    # 2026-10-24 内存瘦身(整体方案·第一层): 原命令只给 model-id,TEI 遂用默认天花板
+    # max_batch_tokens=16384 / max_concurrent_requests=512 / tokenization_workers=32(按核数)
+    # —— 常驻吃满 7.3GB,是基础设施最大单项。研报检索的实际查询是短文本+小批量:
+    #   batch_tokens 16384→4096(1/4) · concurrent 512→64(1/8) · tokenization_workers 32→4(1/8)
+    # 注意: tokenization_workers 必须一起降 —— 实测只降 batch 时 32 个 worker 的自有开销
+    # 仍会在加载期把 6G 上限撞穿(OOMKilled, RestartCount 9),worker 才是加载期峰值主因。
+    # 影响面: 仅 rerank 单批并发/分词线程数下降,检索 QPS 远低于 64,研报无感。
+    command: ["--model-id", "/data/BAAI/bge-reranker-v2-m3", "--auto-truncate",
+              "--max-batch-tokens", "4096", "--max-concurrent-requests", "64",
+              "--tokenization-workers", "4"]
+    mem_limit: 8g
+    memswap_limit: 8g
+    networks:
+      - ragflow
+    volumes:
+      - ./tei_data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: on-failure
+  tei-rerank-proxy:
+    image: python:3.12-slim
+    container_name: ragflow-tei-rerank-proxy-1
+    working_dir: /app
+    command: >
+      sh -c "pip install --no-cache-dir -q -r requirements.txt &&
+             exec flask --app app run --host=0.0.0.0 --port=5000"
+    volumes:
+      - ./tei_rerank_proxy:/app
+    networks:
+      - ragflow
+    ports:
+      - "127.0.0.1:6381:5000"
+    restart: on-failure

@@ -1,0 +1,33 @@
+--- a/pdf_parser.py
++++ b/pdf_parser.py
+@@ -842,7 +842,29 @@
+ 
+             # Strategy 2: font-encoding garbling — all chars are ASCII
+             # punctuation from subset fonts (no CJK output)
+-            if total_count > 0 and self._is_garbled_by_font_encoding(box_chars, min_chars=5):
++            # ── 本机补丁(2026-10-17): min_chars 5 → 20(即本函数自身的默认值) ──
++            # 病灶: 该阈值在**逐框**调用点被硬降到 5,而判据是三个**比例**
++            #   (subset_ratio>=0.3 且 cjk_ratio<0.05 且 punct_ratio>0.4)。
++            #   在 5~9 个字符的框上,`cjk_ratio<0.05` 等价于「一个 CJK 都没有」,
++            #   于是**纯数字/百分比的财务表格单元必然误判**——中文 PDF 的字体
++            #   几乎总是 subset 嵌入,subset_ratio 那关也几乎恒真。
++            # 实测(容器内用 RAGFlow 自己的 pdfplumber + RAGFlowPdfParser 跑真实
++            #   box 粒度,样本=01164 中广核矿业 2025年度報告,246 页):
++            #     min_chars=5  → 触发 **47** 次逐框 OCR 回退
++            #     min_chars=20 → 触发 **0** 次
++            #   被误判的 47 框 **100% 是 0 个 CJK 且字符数 <20**,原文例如
++            #     '(1,394) ' '(6,733) ' '(3,538) ' '(8,952)'   ← 会计负数(括号表示)
++            #     '56.29% (L)' '6.28% (P)'                     ← 持股百分比
++            #   字体 UYXBEE+HelveticaNeueLTStd-Bd / IDERSC+HelveticaNeueLTStd-Lt。
++            # 代价: 每次误判都执行 `b["text"] = ""` 丢弃已正确抽取的文本并改走 OCR
++            #   → 无谓 GPU OCR + 每进程 arena 反复申请卷积内存(`p2o.Conv.0/2`),
++            #     正是 2026-10-16~17 那次 `bfc_arena Available memory of 0`、
++            #     54 篇文档 progress=-1 的直接压力来源之一。
++            # 数据准确性: 已抽验入库 chunk,'56.29% (L)' 与 '4,278,695,652 (L)'
++            #   完整正确、表格结构在 → 本补丁是**性能/稳定性**修复,非纠错。
++            # 同函数在**页级**调用点(本文件 line ~1649)一直用默认 20,从未误报;
++            #   本补丁只是让逐框路径与页级路径口径一致。
++            if total_count > 0 and self._is_garbled_by_font_encoding(box_chars, min_chars=20):
+                 logging.info(
+                     "Page %d: detected font-encoding garbled text (%d chars), falling back to OCR for box at (%.1f, %.1f)",
+                     pagenum,

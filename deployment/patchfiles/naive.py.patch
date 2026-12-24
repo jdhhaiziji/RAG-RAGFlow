@@ -1,0 +1,12 @@
+--- a/naive.py
++++ b/naive.py
+@@ -733,7 +733,8 @@
+         callback(0.63, "Layout analysis ({:.2f}s)".format(timer() - start))
+ 
+         start = timer()
+-        self._table_transformer_job(zoomin)
++        import os as _os
++        self._table_transformer_job(zoomin, auto_rotate=_os.getenv("TABLE_AUTO_ROTATE", "true").lower() in ("true", "1", "yes"))
+         callback(0.65, "Table analysis ({:.2f}s)".format(timer() - start))
+ 
+         start = timer()

@@ -1,0 +1,61 @@
+# P3(2026-09-22)—— 解除「上传被整库拒绝」的 InnoDB 病根
+#
+# ── 现象(实测) ─────────────────────────────────────────────────────────
+#   RAGFlow 上传接口在解析队列饱和时整批报:
+#     peewee.OperationalError: Attempting to close database while transaction is open.
+#   实测:集群在飞 3270 篇时,**单线程上传也是 100% 失败**
+#   (000688 国城矿业 15 分钟零推进,文档数始终 2;1 分钟内服务端 50 次该错误)。
+#
+# ── 机制 ───────────────────────────────────────────────────────────────
+#   6 个 task_executor × 3 线程在解析过程中**高频**调用 set_progress 更新
+#   `document` 表(容器日志里满屏 set_progress),与上传侧的 INSERT 争抢
+#   InnoDB 页/行锁;而缓冲池只有 MySQL 默认的 128MB,远小于实际工作集
+#   (实测 document/task/pipeline_operation_log/file 等合计约 325MB),
+#   于是大量物理 I/O 把持锁时间拉长 → 上传事务超时 → 抛错。
+#
+# ── 澄清(避免误判) ────────────────────────────────────────────────────
+#   RAGFlow 侧**连接池不是瓶颈**:conf/service_conf.yaml 已配
+#   max_connections: 900 / stale_timeout: 300(远超 peewee 默认的 20)。
+#   故本次只在 MySQL 服务端调优。
+#
+# ── 生效方式 ───────────────────────────────────────────────────────────
+#   本目录已由 docker-compose.override.yml 挂载为 /etc/mysql/conf.d:ro,
+#   `docker compose restart mysql` 即生效。
+#   回滚:删除本文件后 restart,即回到 MySQL 默认值。
+#
+# ── 关于 innodb_flush_log_at_trx_commit ────────────────────────────────
+#   1 → 2:由「每次提交都 fsync」改为「每秒 fsync 一次」。
+#   代价:操作系统崩溃/断电时,**最多丢失最近 1 秒**已提交事务
+#   (MySQL 进程自身崩溃不丢)。RAGFlow 是可从本地文件重建的检索投影,
+#   故接受此权衡以换取写入吞吐。若要求最高持久性,把该行改回 1 即可。
+
+[mysqld]
+
+# ① 缓冲池:128M → 4G。工作集约 325MB,4G 可全量驻留(约 12 倍余量),
+#    消除解析/上传争抢时的物理 I/O 与随之而来的长持锁。
+innodb_buffer_pool_size = 4G
+innodb_buffer_pool_instances = 4
+
+# ② 行锁等待:50s → 300s。争抢时先等而不是立刻抛错,
+#    给上传 INSERT 与解析 set_progress 让路的时间窗。
+innodb_lock_wait_timeout = 300
+
+# ③ 写吞吐:redo 容量与日志缓冲加大,降低刷盘频次压力。
+innodb_redo_log_capacity = 1G
+innodb_log_buffer_size = 64M
+
+# ④ 提交刷盘策略(见上方权衡说明)。
+innodb_flush_log_at_trx_commit = 2
+
+# ⑤ I/O 能力:宿主机为 NVMe(/dev/nvme0n1p2),按 SSD 而非默认 200 IOPS 配置。
+innodb_io_capacity = 2000
+innodb_io_capacity_max = 4000
+innodb_read_io_threads = 8
+innodb_write_io_threads = 8
+
+# ⑥ 与 RAGFlow 客户端声明对齐:service_conf.yaml 里 max_allowed_packet=1GB,
+#    而服务端默认仅 64MB,调平避免大 payload 被拒。
+max_allowed_packet = 1G
+
+# ⑦ 表缓存:解析期并发打开表变多,4000 → 8000。
+table_open_cache = 8000
